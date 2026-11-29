@@ -1,5 +1,10 @@
 # Changelog
 
+- 2026-11-29: v0.10.0 kdc: TGS-REQ authenticator subkey (`auth[6]`, card #112) is now supported per RFC 4120 and RFC 4757:
+  a valid RC4-HMAC (etype 23, 16-byte) subkey encrypts `EncTGSRepPart` under `subkey` with RC4-HMAC usage `T=8` (RFC 4757
+  section 3 maps both RFC 4120 usages 8 and 9 to 8) while padata 0xCE/0xD6/0xD7 remain under `D(TGT session key, nonce)`.
+  Malformed or non-RC4 subkeys are rejected.
+
 - 2026-11-09: v0.9.0 kdc: the TGS reply's D7 record carries every signed-in user's Live privileges (multiplayer sessions 254,
   communications 252, profile viewing 249, user-created content 247, purchase content 245, presence 244; no friends-only
   restrictions), in the layout XAM 17559 reads (shared word at 0x58, per-user words at 0x28 + 12*user). Before, every user had

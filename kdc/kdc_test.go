@@ -355,10 +355,18 @@ func TestTGSRejections(t *testing.T) {
 	reject(t, h, tgsReq(name, tgt, session, 9, t0, func(d6 []byte, _ *[][]byte) { d6[d6UsersOff+3] = 1 }), "not authorised by a user AS exchange")
 	// Wrong D6 version.
 	reject(t, h, tgsReq(name, tgt, session, 10, t0, func(d6 []byte, _ *[][]byte) { d6[0] = 5 }), "D6 version")
-	// Authenticator subkey present.
+	// Malformed authenticator subkeys (wrong etype, wrong key size, non-sequence).
 	reject(t, h, tgsReq(name, tgt, session, 11, t0, func(_ []byte, a *[][]byte) {
-		*a = append((*a)[:6], append([][]byte{der.Ctx(6, encKey(rc4hmac.NewKey()))}, (*a)[6:]...)...)
-	}), "subkey")
+		badKey := der.Seq(der.Ctx(0, der.Integer(18)), der.Ctx(1, der.Octet(rc4hmac.NewKey())))
+		*a = append((*a)[:6], append([][]byte{der.Ctx(6, badKey)}, (*a)[6:]...)...)
+	}), "authenticator subkey")
+	reject(t, h, tgsReq(name, tgt, session, 11, t0, func(_ []byte, a *[][]byte) {
+		badKey := der.Seq(der.Ctx(0, der.Integer(etypeRC4)), der.Ctx(1, der.Octet(make([]byte, 8))))
+		*a = append((*a)[:6], append([][]byte{der.Ctx(6, badKey)}, (*a)[6:]...)...)
+	}), "authenticator subkey")
+	reject(t, h, tgsReq(name, tgt, session, 11, t0, func(_ []byte, a *[][]byte) {
+		*a = append((*a)[:6], append([][]byte{der.Ctx(6, der.Octet(rc4hmac.NewKey()))}, (*a)[6:]...)...)
+	}), "authenticator subkey")
 	// Authenticator checksum type not MD5.
 	reject(t, h, tgsReq(name, tgt, session, 12, t0, func(_ []byte, a *[][]byte) {
 		(*a)[3] = der.Ctx(3, der.Seq(der.Ctx(0, der.Integer(1)), der.Ctx(1, der.Octet(make([]byte, 16)))))
@@ -496,5 +504,58 @@ func TestD7UserPrivileges(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint32(rec[0x98:]) != 0x584111F7 {
 		t.Fatal("title moved")
+	}
+}
+
+// TestTGSAuthenticatorSubkey verifies RFC 4120 / RFC 4757 TGS-REQ authenticator
+// subkey handling: EncTGSRepPart is sealed with the subkey (RC4-HMAC T=8) while
+// padata 0xD7 stays under D(TGT session key, nonce).
+func TestTGSAuthenticatorSubkey(t *testing.T) {
+	h, ca := testHandler(t, t0)
+	c := newConsole(t, ca, [5]byte{0x11, 0x22, 0x33, 0x44, 0x55})
+	req, secret := c.macsReq(t, &h.XMACS.PublicKey, 1, t0)
+	rep, _ := handle(t, h, req)
+	cb := decodeCB(t, decodeRep(t, rep, tagASRep, msgASRep, secret, 1, tagEncAS), secret, 1)
+	name := ConsoleDigits(c.cert) + "@xbox.com"
+	acctKey := cb[68:84]
+	xrep, _ := handle(t, h, xeasReq(name, acctKey, 2, t0))
+	xas := decodeRep(t, xrep, tagASRep, msgASRep, acctKey, 2, tagEncAS)
+
+	subkey := rc4hmac.NewKey()
+	tn := uint32(0x12345678)
+	treq := tgsReq(name, xas.ticket, xas.session, tn, t0, func(_ []byte, a *[][]byte) {
+		*a = append((*a)[:6], append([][]byte{der.Ctx(6, encKey(subkey))}, (*a)[6:]...)...)
+	})
+	trep, tres := handle(t, h, treq)
+	if tres.Kind != KindTGS {
+		t.Fatalf("kind %v", tres.Kind)
+	}
+	// EncTGSRepPart decrypts under subkey, not under the TGT session key.
+	tgs := decodeRep(t, trep, tagTGSRep, msgTGSRep, subkey, tn, tagEncTGS)
+	cipher, err := encryptedData(tgs.fields[6].Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc4hmac.Decrypt(xas.session, rc4hmac.UsageReply, cipher); err == nil {
+		t.Fatal("EncTGSRepPart decrypted under TGT session key instead of subkey")
+	}
+	// D7 remains encrypted under D(TGT session key, nonce).
+	d7 := decodeD7(t, tgs, rc4hmac.Derive(xas.session, tn))
+	if !bytes.Equal(d7[0x24:0x28], []byte{10, 0, 2, 2}) {
+		t.Fatalf("SG address %v", d7[0x24:0x28])
+	}
+	// Service ticket is ours and matches the subkey-encrypted EncTGSRepPart session key.
+	tf, err := appSeqFields(tgs.ticket, tagTicket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc, _ := encryptedData(tf[3].Raw)
+	tp, err := rc4hmac.Decrypt(h.TicketKey, rc4hmac.UsageTicket, tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, _ := appSeqFields(tp, tagEncTkt)
+	if k, _ := keyValue(in[1]); !bytes.Equal(k, tgs.session) {
+		t.Fatal("service ticket session key mismatch")
 	}
 }
